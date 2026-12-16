@@ -25,6 +25,7 @@
 #define PRO_CPU 0
 
 #include "src/OV2640.h"
+#include "img_converters.h"
 #include <WiFi.h>
 #include <WebServer.h>
 #include <WiFiClient.h>
@@ -36,10 +37,10 @@
 
 // Select camera model
 //#define CAMERA_MODEL_WROVER_KIT
-#define CAMERA_MODEL_ESP_EYE
+//#define CAMERA_MODEL_ESP_EYE
 //#define CAMERA_MODEL_M5STACK_PSRAM
 //#define CAMERA_MODEL_M5STACK_WIDE
-//#define CAMERA_MODEL_AI_THINKER
+#define CAMERA_MODEL_AI_THINKER
 
 #include "camera_pins.h"
 
@@ -69,6 +70,7 @@ TaskHandle_t tStream;  // actually streaming frames to all connected clients
 
 // frameSync semaphore is used to prevent streaming buffer as it is replaced with the next frame
 SemaphoreHandle_t frameSync = NULL;
+SemaphoreHandle_t cameraSync = NULL;
 
 // Queue stores currently connected clients to whom we are streaming
 QueueHandle_t streamingClients;
@@ -88,6 +90,7 @@ void mjpegCB(void* pvParameters) {
   // Creating frame synchronization semaphore and initializing it
   frameSync = xSemaphoreCreateBinary();
   xSemaphoreGive( frameSync );
+  cameraSync = xSemaphoreCreateMutex();
 
   // Creating a queue to track all connected clients
   streamingClients = xQueueCreate( 10, sizeof(WiFiClient*) );
@@ -116,7 +119,7 @@ void mjpegCB(void* pvParameters) {
 
   //  Registering webserver handling routines
   server.on("/mjpeg/1", HTTP_GET, handleJPGSstream);
-  server.on("/jpg", HTTP_GET, handleJPG);
+  server.on("/jpeg", HTTP_GET, handleJPG);
   server.onNotFound(handleNotFound);
 
   //  Starting webserver
@@ -137,6 +140,15 @@ void mjpegCB(void* pvParameters) {
 // Commonly used variables:
 volatile size_t camSize;    // size of the current frame, byte
 volatile char* camBuf;      // pointer to the current frame
+
+// RGB565 to JPEG conversion.
+// fmt2jpg() allocates the encoded buffer; the caller owns it and must free it.
+static bool rgb565ToJpeg(uint8_t *source, size_t sourceSize,
+                         uint16_t width, uint16_t height,
+                         uint8_t **jpeg, size_t *jpegSize) {
+  return fmt2jpg(source, sourceSize, width, height, PIXFORMAT_RGB565,
+                 35, jpeg, jpegSize);
+}
 
 
 // ==== RTOS task to grab frames from the camera =========================
@@ -160,9 +172,20 @@ void camCB(void* pvParameters) {
 
   for (;;) {
 
-    //  Grab a frame from the camera and query its size
+    //  Grab a frame from the camera and encode it once. The encoded frame is
+    //  shared by all streaming clients, so conversion must happen here rather
+    //  than once per client in streamCB().
+    xSemaphoreTake(cameraSync, portMAX_DELAY);
     cam.run();
-    size_t s = cam.getSize();
+    uint8_t *jpeg = NULL;
+    size_t s = 0;
+    if (!rgb565ToJpeg(cam.getfb(), cam.getSize(), cam.getWidth(), cam.getHeight(),
+                      &jpeg, &s)) {
+      xSemaphoreGive(cameraSync);
+      vTaskDelayUntil(&xLastWakeTime, xFrequency);
+      continue;
+    }
+    xSemaphoreGive(cameraSync);
 
     //  If frame size is more that we have previously allocated - request  125% of the current frame space
     if (s > fSize[ifb]) {
@@ -171,8 +194,8 @@ void camCB(void* pvParameters) {
     }
 
     //  Copy current frame into local buffer
-    char* b = (char*) cam.getfb();
-    memcpy(fbs[ifb], b, s);
+    memcpy(fbs[ifb], jpeg, s);
+    free(jpeg);
 
     //  Let other tasks run and wait until the end of the current frame rate interval (if any time left)
     taskYIELD();
@@ -359,9 +382,22 @@ void handleJPG(void)
   WiFiClient client = server.client();
 
   if (!client.connected()) return;
+  xSemaphoreTake(cameraSync, portMAX_DELAY);
   cam.run();
+
+  uint8_t *jpeg = NULL;
+  size_t jpegSize = 0;
+  if (!rgb565ToJpeg(cam.getfb(), cam.getSize(), cam.getWidth(), cam.getHeight(),
+                    &jpeg, &jpegSize)) {
+    xSemaphoreGive(cameraSync);
+    client.stop();
+    return;
+  }
+  xSemaphoreGive(cameraSync);
+
   client.write(JHEADER, jhdLen);
-  client.write((char*)cam.getfb(), cam.getSize());
+  client.write(jpeg, jpegSize);
+  free(jpeg);
 }
 
 
@@ -411,15 +447,17 @@ void setup()
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
   config.xclk_freq_hz = 20000000;
-  config.pixel_format = PIXFORMAT_JPEG;
+  config.pixel_format = PIXFORMAT_RGB565;
 
   // Frame parameters: pick one
-  //  config.frame_size = FRAMESIZE_UXGA;
-  //  config.frame_size = FRAMESIZE_SVGA;
-  //  config.frame_size = FRAMESIZE_QVGA;
-  config.frame_size = FRAMESIZE_VGA;
+  //config.frame_size = FRAMESIZE_UXGA;
+  //config.frame_size = FRAMESIZE_SVGA;
+  //config.frame_size = FRAMESIZE_QVGA;
+  //config.frame_size = FRAMESIZE_VGA;
+  config.frame_size = FRAMESIZE_240X240;
   config.jpeg_quality = 12;
   config.fb_count = 2;
+  config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
 
 #if defined(CAMERA_MODEL_ESP_EYE)
   pinMode(13, INPUT_PULLUP);
